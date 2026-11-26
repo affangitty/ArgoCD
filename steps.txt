@@ -1,0 +1,127 @@
+
+
+1. Start a local cluster
+# Using kind
+kind create cluster --name argocd-demo
+kubectl cluster-info --context kind-argocd-demo
+kubectl get nodes
+
+# (Alternative) Using minikube
+# minikube start --driver=docker
+# kubectl get nodes
+
+
+2. Install ArgoCD (official manifest)
+kubectl create namespace argocd
+kubectl apply -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
+
+# Wait for all ArgoCD pods to be ready
+kubectl wait --for=condition=Ready pods --all -n argocd --timeout=300s
+kubectl get pods -n argocd
+
+
+3. Log in to the ArgoCD web UI
+# Port-forward the ArgoCD server (keep this terminal open)
+kubectl port-forward svc/argocd-server -n argocd 8080:443
+
+# In a new terminal: get the initial admin password
+kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath="{.data.password}" | base64 -d; echo
+
+
+4. Fork argoproj/argocd-example-apps and clone it
+# Option A: Fork via GitHub UI -> https://github.com/argoproj/argocd-example-apps -> "Fork"
+# Option B: Fork via gh CLI
+gh repo fork argoproj/argocd-example-apps --clone=false
+
+git clone https://github.com/<YOUR_GITHUB_USERNAME>/argocd-example-apps.git
+cd argocd-example-apps
+ls guestbook/
+cat guestbook/guestbook-ui-deployment.yaml
+
+
+5. Create the ArgoCD Application (automated sync)
+# Create guestbook-app.yaml with the following contents:
+
+cat <<'EOF' > guestbook-app.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: guestbook
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/<YOUR_GITHUB_USERNAME>/argocd-example-apps.git
+    targetRevision: HEAD
+    path: guestbook
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: guestbook
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+EOF
+
+kubectl apply -f guestbook-app.yaml
+
+# (Alternative using argocd CLI)
+ARGOCD_PWD=$(kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath="{.data.password}" | base64 -d)
+argocd login localhost:8080 --username admin --password "$ARGOCD_PWD" --insecure
+
+
+ argocd app create guestbook \
+   --repo https://github.com/affangitty/argocd-example-apps.git \
+   --path guestbook \
+   --dest-server https://kubernetes.default.svc \
+   --dest-namespace guestbook \
+   --sync-policy automated --auto-prune --self-heal \
+   --sync-option CreateNamespace=true
+
+# Verify
+kubectl get applications -n argocd
+argocd app get guestbook
+kubectl get deploy,pods,svc -n guestbook
+# Initial replicas should be 1
+
+
+6. Change the replica count in Git and confirm sync
+# Edit guestbook/guestbook-ui-deployment.yaml: change "replicas: 1" to "replicas: 3"
+git diff
+git add guestbook/guestbook-ui-deployment.yaml
+git commit -m "Scale guestbook-ui to 3 replicas"
+git push origin master
+
+# ArgoCD polls Git every ~3 minutes. To speed it up, trigger a refresh:
+argocd app get guestbook --refresh
+# or: kubectl -n argocd annotate application guestbook argocd.argoproj.io/refresh=hard --overwrite
+
+# Confirm the change reached the cluster
+kubectl get deploy guestbook-ui -n guestbook -w
+kubectl get pods -n guestbook
+argocd app history guestbook
+# Expected: READY 3/3, app Synced & Healthy (also visible in the web UI)
+
+
+7. git revert the commit and confirm rollback
+git log --oneline -n 3
+git revert --no-edit HEAD
+git push origin master
+
+# Trigger refresh (optional)
+argocd app get guestbook --refresh
+
+# Confirm rollback
+kubectl get deploy guestbook-ui -n guestbook -w
+kubectl get pods -n guestbook
+argocd app history guestbook
+# Expected: READY 1/1, app Synced & Healthy at the revert commit SHA
+
+
+8. Cleanup
+kubectl delete -f guestbook-app.yaml
+kubectl delete namespace guestbook
+kubectl delete namespace argocd
+kind delete cluster --name argocd-demo
